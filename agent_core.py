@@ -37,6 +37,12 @@ def _get_local_embedder() -> SentenceTransformer:
     return _LOCAL_EMBEDDER
 
 
+def _clean_llm_output(text: Optional[str]) -> str:
+    """移除部分推理模型輸出的 <think>...</think> 內部思考標籤，保留乾淨回覆。"""
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+    return cleaned if cleaned else (text or "").strip()
+
+
 def _pick_available_groq_model(api_key: str) -> str:
     """向 Groq API 動態查詢該金鑰目前有權限存取的可用對話模型，避免因模型下架產生 404。"""
     if api_key in _GROQ_MODEL_CACHE:
@@ -48,7 +54,6 @@ def _pick_available_groq_model(api_key: str) -> str:
         m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)
     ]
 
-    # 排除非對話模型（語音、安全審查、向量、視覺），優先避開 OTPM 額度極低的推理型模型
     strict_excluded = ("whisper", "guard", "embed", "tts", "safeguard", "vision", "r1")
     chat_candidates = [
         mid
@@ -69,7 +74,6 @@ def _pick_available_groq_model(api_key: str) -> str:
             f"此 Groq 金鑰目前沒有可用的對話模型，帳號回傳清單：{available_ids}"
         )
 
-    # 優先挑選免費額度較寬鬆的通用模型，最後才選 qwen
     preferred_patterns = (
         "llama-3.3",
         "llama-3.1",
@@ -531,34 +535,92 @@ class NCCUBirdRAG:
 
 
 # ==========================================
-# 階段 1：Planning (第 1 次 LLM 呼叫)
+# 階段 1：Planning (優先零 Token 本機規則解析，省下 Groq 額度)
 # ==========================================
+def _extract_json_from_text(raw: str) -> Dict[str, Any]:
+    """從模型回覆中安全擷取 JSON 物件（相容帶有 <think> 思考標籤或 Markdown 區塊的輸出）。"""
+    cleaned = _clean_llm_output(raw)
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if not match:
+        raise ValueError(f"無法在回覆中找到 JSON：{cleaned[:120]}")
+    return json.loads(match.group(0))
+
+
+def _local_rule_planning(user_input: str, ui_mode: str) -> Optional[Dict[str, Any]]:
+    """本機零 Token 快速規劃器：精準解析常見月份、特定鳥種與猜謎指令，避免消耗 Groq 額度。"""
+    text = (user_input or "").strip()
+    is_quiz = ui_mode in ("政大賞鳥猜謎挑戰", "賞鳥猜謎挑戰")
+    recommend_song = not any(
+        k in text for k in ("不要推歌", "不用推歌", "不要歌", "不用配樂", "不推歌")
+    )
+
+    invalid_month = re.search(r"(?<!\d)(?:0|1[3-9]|[2-9]\d)\s*月", text)
+    if invalid_month:
+        return {
+            "intent": "quiz" if is_quiz else "month_recommend",
+            "month": None,
+            "target_species": None,
+            "top_n": 5,
+            "recommend_song": recommend_song,
+            "need_clarify": True,
+            "quiz_bird_rank": random.randint(0, 7) if is_quiz else None,
+        }
+
+    month_match = re.search(r"(?<!\d)(1[0-2]|[1-9])\s*月", text)
+    month_val = int(month_match.group(1)) if month_match else None
+
+    if not is_quiz and month_val is None and text:
+        species_hints = ("幾月", "哪裡", "看到", "出現", "最多", "特徵", "介紹", "找")
+        cleaned_sp = re.sub(
+            r"(請問|在政大|政大|幾月|最容易|看到|找得到|有|出現|最多|哪裡|的|？|\?|\s)+",
+            "",
+            text,
+        ).strip()
+        if cleaned_sp and (any(h in text for h in species_hints) or len(text) <= 8):
+            return {
+                "intent": "species_query",
+                "month": None,
+                "target_species": cleaned_sp,
+                "top_n": 5,
+                "recommend_song": recommend_song,
+                "need_clarify": False,
+                "quiz_bird_rank": None,
+            }
+
+    if is_quiz or month_val is not None or not text:
+        return {
+            "intent": "quiz" if is_quiz else "month_recommend",
+            "month": month_val,
+            "target_species": None,
+            "top_n": 5,
+            "recommend_song": recommend_song,
+            "need_clarify": month_val is None,
+            "quiz_bird_rank": random.randint(0, 7) if is_quiz else None,
+        }
+
+    return None
+
+
 def stage1_planning(
     user_input: str,
     ui_mode: str,
     api_key: Optional[str] = None,
     client: Optional[OpenAI] = None,
 ) -> str:
-    """解析使用者輸入與模式，輸出結構化 JSON 計畫。"""
+    """解析使用者輸入與模式，優先使用本機零 Token 規則規劃，複雜語句才呼叫 LLM。"""
     active_client = client or get_client(api_key)
+
+    local_plan = _local_rule_planning(user_input, ui_mode)
+    if local_plan is not None:
+        return json.dumps(local_plan, ensure_ascii=False, indent=2)
+
     _, _, _, chat_model = _resolve_api_config(api_key=api_key, client=active_client)
     system_prompt = """
-    你是「歡迎來到政大鳥世界」的 Planning 規劃模組。請分析使用者輸入與介面模式，輸出精簡的 JSON 格式（不要有多餘文字）。
-    JSON 欄位規範：
-- "intent":
-  - 若介面模式為「政大賞鳥猜謎挑戰」，固定填 "quiz"
-  - 若使用者詢問特定鳥種幾月看得到、在哪裡看或相關特性，填 "species_query"
-  - 其他查詢月份常見鳥類或未明講內容，填 "month_recommend"
-- "month": 整數 1~12。若未提及月份或輸入無效，填 null
-- "target_species": 若 intent 為 "species_query"，填入鳥種名稱，否則填 null
-- "top_n": 推薦鳥種數量，預設 5（4~6 之間）
-- "recommend_song": 布林值，預設 true；若明確要求不要推歌則填 false
-- "need_clarify": 布林值（species_query 且缺鳥名，或 month_recommend/quiz 且缺月份時填 true，其餘 false）
-- "quiz_bird_rank": 整數 0~7（僅 quiz 模式填入，其餘 null）
+    你是「歡迎來到政大鳥世界」的 Planning 規劃模組。請直接輸出 JSON（不要思考過程與多餘文字）：
+{"intent": "month_recommend 或 species_query 或 quiz", "month": 1到12整數或null, "target_species": "鳥名或null", "top_n": 5, "recommend_song": true, "need_clarify": false, "quiz_bird_rank": null}
     """
     res = active_client.chat.completions.create(
         model=chat_model,
-        response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": system_prompt},
             {
@@ -567,11 +629,10 @@ def stage1_planning(
             },
         ],
         temperature=0.1,
-        max_tokens=200,
+        max_tokens=500,
     )
-    plan = json.loads(res.choices[0].message.content)
+    plan = _extract_json_from_text(res.choices[0].message.content)
 
-    # 正規化與防呆驗證
     if ui_mode in ("政大賞鳥猜謎挑戰", "賞鳥猜謎挑戰"):
         plan["intent"] = "quiz"
 
@@ -636,7 +697,7 @@ def _scrub_bird_name(text: str, bird_name: str, aliases: Dict[str, str]) -> str:
 
 
 # ==========================================
-# 階段 2：依「計畫 + 檢索結果」生成回覆 (第 2 次 LLM 呼叫)
+# 階段 2：依「計畫 + 檢索結果」生成回覆
 # ==========================================
 def stage2_generate_with_details(
     plan_json_str: str,
@@ -719,7 +780,7 @@ def stage2_generate_with_details(
             else "本次計畫設定 `recommend_song` 為 false，請勿推薦任何歌曲。"
         )
         sys_prompt = f"""
-        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請用繁體中文**簡潔扼要**回覆（總字數控制在 350 字以內），
+        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請直接用繁體中文**簡潔扼要**回覆（不要輸出思考過程，總字數 350 字以內），
         根據檢索資料說明這隻鳥在政大幾月最容易看到、各月頻率變化（可簡短提醒 7 月樣本僅 3 份），
         以及政大觀察地點與小撇步。{song_rule}
         嚴禁編造檢索資料以外的數據、百分比或校園地點。
@@ -734,7 +795,7 @@ def stage2_generate_with_details(
                 },
             ],
             temperature=0.3,
-            max_tokens=650,
+            max_tokens=850,
         )
         debug_chunks = [sp_chunk["text"]] + [c["text"] for c in loc_chunks]
         bird_photos = collect_bird_photos(
@@ -742,7 +803,7 @@ def stage2_generate_with_details(
             aliases=rag_kb.extra_data.get("aliases", {}),
         )
         return {
-            "response": res.choices[0].message.content,
+            "response": _clean_llm_output(res.choices[0].message.content),
             "retrieved_summary": _format_retrieved_debug(plan, debug_chunks),
             "quiz_state": None,
             "bird_photos": bird_photos,
@@ -789,7 +850,7 @@ def stage2_generate_with_details(
         )
 
         sys_prompt = f"""
-        你是「政大賞鳥猜謎挑戰」的關主！請用繁體中文**簡潔**出題（總字數控制在 300 字以內）。
+        你是「政大賞鳥猜謎挑戰」的關主！請直接用繁體中文**簡潔**出題（不要輸出思考過程，總字數 300 字以內）。
         【本題謎底】：{secret_bird}（{month}月出現頻率：{secret_freq}）
 
         規則：
@@ -807,10 +868,10 @@ def stage2_generate_with_details(
                 {"role": "user", "content": f"【謎底詳細資料】\n{secret_enrich}"},
             ],
             temperature=0.4,
-            max_tokens=550,
+            max_tokens=750,
         )
         clues_text = _scrub_bird_name(
-            res.choices[0].message.content,
+            _clean_llm_output(res.choices[0].message.content),
             secret_bird,
             rag_kb.extra_data.get("aliases", {}),
         )
@@ -851,7 +912,7 @@ def stage2_generate_with_details(
     )
 
     sys_prompt = f"""
-    你是「歡迎來到政大鳥世界」的賞鳥學長。請用繁體中文**精簡扼要**回覆（總字數控制在 400 字以內）：
+    你是「歡迎來到政大鳥世界」的賞鳥學長。請直接用繁體中文**精簡扼要**回覆（不要輸出思考過程，總字數 400 字以內）：
 1. **只能使用檢索資料中的鳥種、出現頻率與政大地點，絕對不可編造**。
 2. 依序條列介紹 **前 {top_n} 名**鳥種，每種鳥用 2 行精簡列出：
   - **鳥種名稱（頻率%）**｜📍 觀察地點
@@ -874,7 +935,7 @@ def stage2_generate_with_details(
             },
         ],
         temperature=0.35,
-        max_tokens=650,
+        max_tokens=850,
     )
     debug_chunks = (
         [month_chunk["text"]]
@@ -886,7 +947,7 @@ def stage2_generate_with_details(
         aliases=rag_kb.extra_data.get("aliases", {}),
     )
     return {
-        "response": warning_banner + res.choices[0].message.content,
+        "response": warning_banner + _clean_llm_output(res.choices[0].message.content),
         "retrieved_summary": _format_retrieved_debug(plan, debug_chunks),
         "quiz_state": None,
         "bird_photos": bird_photos,
@@ -988,7 +1049,7 @@ def evaluate_quiz_turn(
                     {
                         "role": "system",
                         "content": (
-                            f"你是政大賞鳥猜謎關主，請用繁體中文（50字以內）為「{secret_bird}」提供一條更明顯的加碼線索"
+                            f"你是政大賞鳥猜謎關主，請直接用繁體中文（50字以內，不要輸出思考過程）為「{secret_bird}」提供一條更明顯的加碼線索"
                             f"（可提示字數或政大出沒細節），但絕對不可直接說出「{secret_bird}」的名字！"
                         ),
                     },
@@ -998,10 +1059,12 @@ def evaluate_quiz_turn(
                     },
                 ],
                 temperature=0.4,
-                max_tokens=150,
+                max_tokens=300,
             )
             extra_hint = _scrub_bird_name(
-                res.choices[0].message.content, secret_bird, aliases
+                _clean_llm_output(res.choices[0].message.content),
+                secret_bird,
+                aliases,
             )
             return f"💡 **加碼提示**：{extra_hint}", quiz_state
         except Exception:
