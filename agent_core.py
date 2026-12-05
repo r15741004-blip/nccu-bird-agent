@@ -20,13 +20,13 @@ EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 CHAT_MODEL = "gpt-4o-mini"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_CHAT_MODEL = "llama-3.1-8b-instant"
 
 BASE_DIR = Path(__file__).resolve().parent
 BIRD_PHOTOS_DIR = BASE_DIR / "bird_photos"
 PHOTO_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 
 _LOCAL_EMBEDDER: Optional[SentenceTransformer] = None
+_GROQ_MODEL_CACHE: Dict[str, str] = {}
 
 
 def _get_local_embedder() -> SentenceTransformer:
@@ -35,6 +35,51 @@ def _get_local_embedder() -> SentenceTransformer:
     if _LOCAL_EMBEDDER is None:
         _LOCAL_EMBEDDER = SentenceTransformer(EMBEDDING_MODEL)
     return _LOCAL_EMBEDDER
+
+
+def _pick_available_groq_model(api_key: str) -> str:
+    """向 Groq API 動態查詢該金鑰目前有權限存取的可用對話模型，避免因模型下架產生 404。"""
+    if api_key in _GROQ_MODEL_CACHE:
+        return _GROQ_MODEL_CACHE[api_key]
+
+    temp_client = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+    models_resp = temp_client.models.list()
+    available_ids = [
+        m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)
+    ]
+
+    excluded_keywords = ("whisper", "guard", "embed", "tts", "safeguard", "vision")
+    chat_candidates = [
+        mid
+        for mid in available_ids
+        if not any(kw in mid.lower() for kw in excluded_keywords)
+    ]
+
+    if not chat_candidates:
+        raise RuntimeError(
+            f"此 Groq 金鑰目前沒有可用的對話模型，帳號回傳清單：{available_ids}"
+        )
+
+    preferred_patterns = (
+        "70b",
+        "32b",
+        "17b",
+        "8b",
+        "llama",
+        "qwen",
+        "gemma",
+        "gpt-oss",
+    )
+    chosen = chat_candidates[0]
+    for pattern in preferred_patterns:
+        matched = next((mid for mid in chat_candidates if pattern in mid.lower()), None)
+        if matched:
+            chosen = matched
+            break
+
+    _GROQ_MODEL_CACHE[api_key] = chosen
+    print(f"🤖 已自動為此 Groq 金鑰選用可用模型：{chosen}")
+    return chosen
 
 
 def normalize_zh(text: str) -> str:
@@ -92,7 +137,7 @@ def collect_bird_photos(
 def _resolve_api_config(
     api_key: Optional[str] = None, client: Optional[OpenAI] = None
 ) -> Tuple[str, Optional[str], str, str]:
-    """依據金鑰格式（OpenAI、OpenRouter sk-or- 或 Groq gsk_）自動決定 base_url 與模型名稱。"""
+    """依據金鑰格式（OpenAI、OpenRouter sk-or- 或 Groq gsk_）自動決定 base_url 與可用模型名稱。"""
     resolved_key = (api_key or os.getenv("OPENAI_API_KEY") or "").strip()
     env_base_url = (os.getenv("OPENAI_BASE_URL") or "").strip() or None
 
@@ -112,14 +157,15 @@ def _resolve_api_config(
     is_openrouter = bool(env_base_url and "openrouter.ai" in env_base_url)
     is_groq = bool(env_base_url and "groq.com" in env_base_url)
 
-    if is_groq:
-        default_chat = GROQ_CHAT_MODEL
+    if os.getenv("CHAT_MODEL"):
+        chat_model = os.getenv("CHAT_MODEL").strip()
+    elif is_groq:
+        chat_model = _pick_available_groq_model(resolved_key)
     elif is_openrouter:
-        default_chat = f"openai/{CHAT_MODEL}"
+        chat_model = f"openai/{CHAT_MODEL}"
     else:
-        default_chat = CHAT_MODEL
+        chat_model = CHAT_MODEL
 
-    chat_model = os.getenv("CHAT_MODEL", default_chat)
     return resolved_key, env_base_url, EMBEDDING_MODEL, chat_model
 
 
