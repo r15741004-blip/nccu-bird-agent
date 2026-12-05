@@ -20,7 +20,7 @@ EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 CHAT_MODEL = "gpt-4o-mini"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_CHAT_MODEL = "llama-3.3-70b-versatile"
+GROQ_CHAT_MODEL = "llama-3.1-8b-instant"
 
 BASE_DIR = Path(__file__).resolve().parent
 BIRD_PHOTOS_DIR = BASE_DIR / "bird_photos"
