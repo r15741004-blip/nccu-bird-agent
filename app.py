@@ -123,11 +123,15 @@ def _has_env_key() -> bool:
 def _key_status_markdown(api_key_input: str) -> str:
     typed = (api_key_input or "").strip()
     if typed:
+        if typed.startswith("gsk_"):
+            return "🟢 **已輸入 Groq 金鑰**，可以直接開始查詢或挑戰猜謎！"
+        if typed.startswith("sk-or-"):
+            return "🟢 **已輸入 OpenRouter 金鑰**，可以直接開始查詢或挑戰猜謎！"
         if typed.startswith("sk-"):
-            return "🟢 **已輸入金鑰**，可以直接開始查詢或挑戰猜謎！"
-        return "🟡 **提醒**：金鑰通常以 `sk-` 開頭，請確認是否複製完整。"
+            return "🟢 **已輸入 OpenAI 金鑰**，可以直接開始查詢或挑戰猜謎！"
+        return "🟡 **提醒**：金鑰通常以 `sk-`（OpenAI / OpenRouter）或 `gsk_`（Groq）開頭，請確認是否複製完整。"
     if _has_env_key():
-        return "🟢 **已完成金鑰設定**，你可以直接開始探索政大鳥世界！"
+        return "🟢 **已完成環境金鑰設定**，你可以直接開始探索政大鳥世界！"
     return "🔴 **尚未設定金鑰**：請先在上方貼上你的服務金鑰，再點擊「開始探索」。"
 
 
@@ -149,9 +153,9 @@ def run_exploration(user_input, ui_mode, api_key_input):
     key = _clean_api_key(api_key_input)
     try:
         plan_json = stage1_planning(user_input, ui_mode, api_key=key)
-    except Exception:
+    except Exception as e:
         return (
-            "⚠️ **目前還無法連線喔！** 請確認上方「🔑 金鑰設定」是否已填妥正確的金鑰，再試一次。",
+            f"⚠️ **目前還無法連線喔！** 請確認上方「🔑 金鑰設定」是否已填妥正確的金鑰（支援 `sk-` 或 `gsk_`），再試一次。\n\n> 🔍 錯誤細節：`{type(e).__name__}: {e}`",
             gr.update(value=[], visible=False),
             gr.update(value="", visible=False),
             None,
@@ -159,7 +163,18 @@ def run_exploration(user_input, ui_mode, api_key_input):
             "",
         )
 
-    result = stage2_generate_with_details(plan_json, rag_kb, api_key=key)
+    try:
+        result = stage2_generate_with_details(plan_json, rag_kb, api_key=key)
+    except Exception as e:
+        return (
+            f"⚠️ **生成回覆時發生連線錯誤**：`{type(e).__name__}: {e}`",
+            gr.update(value=[], visible=False),
+            gr.update(value="", visible=False),
+            None,
+            gr.update(visible=False),
+            "",
+        )
+
     quiz_state = result["quiz_state"]
     quiz_visible = bool(quiz_state and quiz_state.get("active"))
     photos = result.get("bird_photos", [])
@@ -227,7 +242,7 @@ with gr.Blocks(**_blocks_kwargs) as demo:
         with gr.Row():
             api_key_box = gr.Textbox(
                 label="貼上你的服務金鑰",
-                placeholder="貼上以 sk- 開頭的金鑰（已設定過可直接留空使用）",
+                placeholder="貼上以 sk-（OpenAI/OpenRouter）或 gsk_（Groq）開頭的金鑰（已設定過可直接留空）",
                 type="password",
                 scale=3,
             )
