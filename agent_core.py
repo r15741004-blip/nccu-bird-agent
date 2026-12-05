@@ -38,15 +38,13 @@ def _get_local_embedder() -> SentenceTransformer:
 
 
 def _clean_llm_output(text: Optional[str]) -> str:
-    """移除推理模型的 <think> 標籤；若思考未閉合導致截斷，安全去除標籤前綴。"""
+    """移除推理模型的 <think> 標籤；若思考未閉合導致截斷，回傳空字串觸發完整保底排版。"""
     raw = (text or "").strip()
     if not raw:
         return ""
     if "<think>" in raw and "</think>" in raw:
-        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-        return cleaned
+        return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
     if "<think>" in raw and "</think>" not in raw:
-        # 思考過程耗盡 tokens 尚未閉合，回傳空字串觸發本機保底排版
         return ""
     return raw
 
@@ -58,11 +56,12 @@ def _create_chat_completion(
     temperature: float,
     max_tokens: int,
 ) -> str:
-    """統一呼叫對話模型；針對支援關閉推理的 Groq 模型自動隱藏 thinking tokens。"""
+    """統一呼叫對話模型；抑制推理耗時並偵測 finish_reason='length'，避免輸出寫到一半被截斷。"""
     is_groq = "groq.com" in str(getattr(client, "base_url", "") or "")
     extra_body: Dict[str, Any] = {}
     if is_groq and any(k in model.lower() for k in ("qwen", "deepseek", "gpt-oss")):
         extra_body["reasoning_format"] = "hidden"
+        extra_body["reasoning_effort"] = "none"
 
     try:
         kwargs: Dict[str, Any] = {
@@ -74,16 +73,19 @@ def _create_chat_completion(
         if extra_body:
             kwargs["extra_body"] = extra_body
         res = client.chat.completions.create(**kwargs)
-        return _clean_llm_output(res.choices[0].message.content)
     except Exception:
-        # 若該模型不支援 reasoning_format 參數，自動退回標準參數重試
         res = client.chat.completions.create(
             model=model,
             messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
         )
-        return _clean_llm_output(res.choices[0].message.content)
+
+    choice = res.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        return ""
+
+    return _clean_llm_output(choice.message.content)
 
 
 def _pick_available_groq_model(api_key: str) -> str:
@@ -580,9 +582,11 @@ def _build_fallback_month_response(
     month_song: Dict[str, str],
     recommend_song: bool,
 ) -> str:
-    """當 LLM 輸出被推理 tokens 佔滿而為空時，使用 RAG 檢索結果直接排版，確保永遠有完整文字介紹。"""
+    """當 LLM 輸出達字數上限被截斷時，使用 RAG 檢索結果直接排版，確保永遠有完整文字介紹。"""
     sp_dict = rag_kb.extra_data.get("species_info", {})
-    sections = [f"歡迎來到政大鳥世界！以下是政大 **{month}月** 最常見的前 {len(top_birds_slice)} 名鳥種推薦：\n"]
+    sections = [
+        f"歡迎來到政大鳥世界！以下是政大 **{month}月** 最常見的前 {len(top_birds_slice)} 名鳥種推薦：\n"
+    ]
     for idx, (name, freq) in enumerate(top_birds_slice, 1):
         canonical = rag_kb.resolve_species_alias(name)
         info = sp_dict.get(name) or sp_dict.get(canonical) or {}
@@ -869,7 +873,22 @@ def stage2_generate_with_details(
             max_tokens=850,
         )
         if not reply_text:
-            reply_text = f"### 🐦 {sp_chunk['key']} 政大觀察情報\n\n{sp_chunk['text']}\n\n{enrich_text}"
+            sp_info = rag_kb.extra_data.get("species_info", {}).get(sp_chunk["key"], {})
+            locs = "、".join(sp_info.get("locations", ["政大校園樹林與步道"]))
+            song_line = (
+                f"\n\n🎵 **專屬配對 K-pop**：**{sp_info.get('song', 'SEVENTEEN - God of Music')}**\n"
+                f"> {sp_info.get('song_reason', '適合在政大校園散步賞鳥時聆聽的正能量歌曲！')}"
+                if plan.get("recommend_song", True)
+                else ""
+            )
+            reply_text = (
+                f"### 🐦 {sp_chunk['key']} 政大觀察情報\n\n"
+                f"{sp_chunk['text']}\n\n"
+                f"- 📍 **政大最佳觀察地點**：{locs}\n"
+                f"- ✨ **外觀與聲音特徵**：{sp_info.get('features', '政大校園紀錄鳥種。')}\n"
+                f"- 💡 **生態小知識**：{sp_info.get('fun_fact', '紀錄於 2022–2026 政大 eBird 熱點。')}"
+                f"{song_line}"
+            )
 
         debug_chunks = [sp_chunk["text"]] + [c["text"] for c in loc_chunks]
         bird_photos = collect_bird_photos(
