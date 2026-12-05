@@ -12,15 +12,29 @@ import faiss
 import numpy as np
 from dotenv import load_dotenv
 from openai import OpenAI
+from sentence_transformers import SentenceTransformer
 
 load_dotenv()
 
-EMBEDDING_MODEL = "text-embedding-3-small"
+EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 CHAT_MODEL = "gpt-4o-mini"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_CHAT_MODEL = "llama-3.3-70b-versatile"
+
 BASE_DIR = Path(__file__).resolve().parent
 BIRD_PHOTOS_DIR = BASE_DIR / "bird_photos"
 PHOTO_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+_LOCAL_EMBEDDER: Optional[SentenceTransformer] = None
+
+
+def _get_local_embedder() -> SentenceTransformer:
+    """延遲載入本機免費多語言 Embedding 模型（支援中文，不消耗 API 額度）。"""
+    global _LOCAL_EMBEDDER
+    if _LOCAL_EMBEDDER is None:
+        _LOCAL_EMBEDDER = SentenceTransformer(EMBEDDING_MODEL)
+    return _LOCAL_EMBEDDER
 
 
 def normalize_zh(text: str) -> str:
@@ -78,37 +92,44 @@ def collect_bird_photos(
 def _resolve_api_config(
     api_key: Optional[str] = None, client: Optional[OpenAI] = None
 ) -> Tuple[str, Optional[str], str, str]:
-    """依據金鑰格式（OpenAI 或 OpenRouter sk-or-v1-）自動決定 base_url 與模型名稱。"""
+    """依據金鑰格式（OpenAI、OpenRouter sk-or- 或 Groq gsk_）自動決定 base_url 與模型名稱。"""
     resolved_key = (api_key or os.getenv("OPENAI_API_KEY") or "").strip()
     env_base_url = (os.getenv("OPENAI_BASE_URL") or "").strip() or None
 
-    if not env_base_url and resolved_key.startswith("sk-or-v1-"):
-        env_base_url = OPENROUTER_BASE_URL
+    if not env_base_url:
+        if resolved_key.startswith("sk-or-"):
+            env_base_url = OPENROUTER_BASE_URL
+        elif resolved_key.startswith("gsk_"):
+            env_base_url = GROQ_BASE_URL
 
     if not env_base_url and client is not None:
         client_base = str(getattr(client, "base_url", "") or "")
         if "openrouter.ai" in client_base:
             env_base_url = OPENROUTER_BASE_URL
+        elif "groq.com" in client_base:
+            env_base_url = GROQ_BASE_URL
 
     is_openrouter = bool(env_base_url and "openrouter.ai" in env_base_url)
-    emb_model = os.getenv(
-        "EMBEDDING_MODEL",
-        f"openai/{EMBEDDING_MODEL}" if is_openrouter else EMBEDDING_MODEL,
-    )
-    chat_model = os.getenv(
-        "CHAT_MODEL",
-        f"openai/{CHAT_MODEL}" if is_openrouter else CHAT_MODEL,
-    )
-    return resolved_key, env_base_url, emb_model, chat_model
+    is_groq = bool(env_base_url and "groq.com" in env_base_url)
+
+    if is_groq:
+        default_chat = GROQ_CHAT_MODEL
+    elif is_openrouter:
+        default_chat = f"openai/{CHAT_MODEL}"
+    else:
+        default_chat = CHAT_MODEL
+
+    chat_model = os.getenv("CHAT_MODEL", default_chat)
+    return resolved_key, env_base_url, EMBEDDING_MODEL, chat_model
 
 
 def get_client(api_key: Optional[str] = None) -> OpenAI:
-    """建立 OpenAI / OpenRouter 相容 Client，優先使用傳入的金鑰，否則讀取環境變數。"""
+    """建立 OpenAI / OpenRouter / Groq 相容 Client，優先使用傳入的金鑰，否則讀取環境變數。"""
     resolved_key, base_url, _, _ = _resolve_api_config(api_key=api_key)
     if not resolved_key:
         raise RuntimeError(
-            "找不到 OPENAI_API_KEY。請在專案根目錄建立 .env 檔設定 OPENAI_API_KEY，"
-            "或在介面上的「🔑 API Key 設定」欄位貼上你的 OpenAI / OpenRouter API Key。"
+            "找不到 API Key。請設定 OPENAI_API_KEY（支援 OpenAI sk-、OpenRouter sk-or- 或 Groq gsk_），"
+            "或在介面上的「🔑 金鑰設定」欄位貼上你的 API Key。"
         )
     return OpenAI(api_key=resolved_key, base_url=base_url) if base_url else OpenAI(
         api_key=resolved_key
@@ -126,7 +147,7 @@ class NCCUBirdRAG:
         cache_dir: str | Path = BASE_DIR / ".rag_cache",
         api_key: Optional[str] = None,
         client: Optional[OpenAI] = None,
-        lazy_index: bool = True,
+        lazy_index: bool = False,
     ) -> None:
         self.month_md_path = Path(month_md_path)
         self.species_md_path = Path(species_md_path)
@@ -144,16 +165,10 @@ class NCCUBirdRAG:
         self.chunks: List[Dict[str, Any]] = []
         self.index: Optional[faiss.IndexFlatL2] = None
         self._parse_sources_to_chunks()
-
-        if not lazy_index or self._has_valid_cache() or self._can_create_client():
-            self.ensure_index()
+        self.ensure_index()
 
     def _can_create_client(self) -> bool:
-        return bool(
-            self._client
-            or (self._api_key and self._api_key.strip())
-            or (os.getenv("OPENAI_API_KEY") or "").strip()
-        )
+        return True
 
     def _get_client(self, api_key: Optional[str] = None) -> OpenAI:
         if api_key and api_key.strip():
@@ -258,21 +273,15 @@ class NCCUBirdRAG:
     def _embed_batch(
         self, texts: List[str], api_key: Optional[str] = None
     ) -> np.ndarray:
-        client = self._get_client(api_key)
-        _, _, emb_model, _ = _resolve_api_config(api_key=api_key or self._api_key, client=client)
-        all_embeddings: List[List[float]] = []
-        batch_size = 100
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            res = client.embeddings.create(input=batch, model=emb_model)
-            all_embeddings.extend(item.embedding for item in res.data)
-        return np.array(all_embeddings, dtype="float32")
+        embedder = _get_local_embedder()
+        vectors = embedder.encode(texts, convert_to_numpy=True)
+        return np.array(vectors, dtype="float32")
 
     def _embed(self, text: str, api_key: Optional[str] = None) -> np.ndarray:
         return self._embed_batch([text], api_key=api_key)[0]
 
     def ensure_index(self, api_key: Optional[str] = None) -> None:
-        """確保 FAISS 索引已載入；若無快取則呼叫 Embedding API 建立並寫入快取。"""
+        """確保 FAISS 索引已載入；若無快取則使用本機模型建立並寫入快取。"""
         if self.index is not None:
             return
 
@@ -320,7 +329,6 @@ class NCCUBirdRAG:
             if c["type"] == "species" and normalize_zh(c["key"]) == norm_q:
                 return c["key"]
 
-        # 部分匹配（例如「繡眼」對應「斯氏繡眼(綠繡眼)」）
         for c in self.chunks:
             if c["type"] == "species" and norm_q and norm_q in normalize_zh(c["key"]):
                 return c["key"]
@@ -353,7 +361,6 @@ class NCCUBirdRAG:
         self.ensure_index(api_key=api_key)
         canonical = self.resolve_species_alias(species_name)
 
-        # 先嘗試精準對齊，同時透過 FAISS 語意檢索做語意備援
         for c in self.chunks:
             if c["type"] == "species" and normalize_zh(c["key"]) == normalize_zh(
                 canonical
@@ -483,19 +490,19 @@ def stage1_planning(
     system_prompt = """
     你是「歡迎來到政大鳥世界」的 Planning 規劃模組。請分析使用者輸入與介面模式，輸出嚴格的 JSON 格式（不要有 JSON 以外的文字）。
     JSON 欄位規範：
-    - "intent":
-        * 若介面模式為「政大賞鳥猜謎挑戰」，固定填 "quiz"
-        * 若使用者詢問特定鳥種幾月看得到、在哪裡看或相關特性（例如「五色鳥幾月最多？」、「請問在政大幾月最容易看到臺灣藍鵲？」），填 "species_query"
-        * 其他查詢月份常見鳥類或未明講內容，填 "month_recommend"
-    - "month": 整數 1~12。若使用者未提及月份或輸入無效（如「13月」、「0月」、「隨便」），填 null
-    - "target_species": 若 intent 為 "species_query"，填入鳥種名稱（如 "五色鳥"、"臺灣藍鵲"），否則填 null
-    - "top_n": 推薦鳥種數量，預設 5（請嚴格控制在 4~6 之間）
-    - "recommend_song": 布林值，預設 true；若使用者明確要求不要推歌、不用配樂，則填 false
-    - "need_clarify": 布林值。
-        * 若 intent 為 "species_query" 且 target_species 為 null，填 true
-        * 若 intent 為 "month_recommend" 或 "quiz" 且 month 為 null，填 true
-        * 其餘情況填 false
-    - "quiz_bird_rank": 整數 0~7，僅在 intent 為 "quiz" 時填入，其餘可填 null
+- "intent":
+  - 若介面模式為「政大賞鳥猜謎挑戰」，固定填 "quiz"
+  - 若使用者詢問特定鳥種幾月看得到、在哪裡看或相關特性（例如「五色鳥幾月最多？」、「請問在政大幾月最容易看到臺灣藍鵲？」），填 "species_query"
+  - 其他查詢月份常見鳥類或未明講內容，填 "month_recommend"
+- "month": 整數 1~12。若使用者未提及月份或輸入無效（如「13月」、「0月」、「隨便」），填 null
+- "target_species": 若 intent 為 "species_query"，填入鳥種名稱（如 "五色鳥"、"臺灣藍鵲"），否則填 null
+- "top_n": 推薦鳥種數量，預設 5（請嚴格控制在 4~6 之間）
+- "recommend_song": 布林值，預設 true；若使用者明確要求不要推歌、不用配樂，則填 false
+- "need_clarify": 布林值。
+  - 若 intent 為 "species_query" 且 target_species 為 null，填 true
+  - 若 intent 為 "month_recommend" 或 "quiz" 且 month 為 null，填 true
+  - 其餘情況填 false
+- "quiz_bird_rank": 整數 0~7，僅在 intent 為 "quiz" 時填入，其餘可填 null
     """
     res = active_client.chat.completions.create(
         model=chat_model,
@@ -602,7 +609,7 @@ def stage2_generate_with_details(
     except RuntimeError as e:
         return {
             "response": f"⚠️ **尚未設定 API 金鑰**：{e}",
-            "retrieved_summary": "未設定 OPENAI_API_KEY。",
+            "retrieved_summary": "未設定 API Key。",
             "quiz_state": None,
         }
 
@@ -659,7 +666,7 @@ def stage2_generate_with_details(
             else "本次計畫設定 `recommend_song` 為 false，請勿推薦任何歌曲。"
         )
         sys_prompt = f"""
-        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請根據檢索到的【鳥種月份資料】與【地點與歌曲補充】，
+        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請全程使用繁體中文，根據檢索到的【鳥種月份資料】與【地點與歌曲補充】，
         告訴使用者這隻鳥在政大幾月最容易看到、各月頻率變化（可特別提醒 7 月因清單僅 3 份樣本極少僅供參考），
         以及要去政大哪裡找牠與觀察小撇步。{song_rule}
         嚴禁編造檢索資料以外的數據、百分比或校園地點。
@@ -728,17 +735,17 @@ def stage2_generate_with_details(
         )
 
         sys_prompt = f"""
-        你是「政大賞鳥猜謎挑戰」的關主！
+        你是「政大賞鳥猜謎挑戰」的關主！請全程使用繁體中文。
         【本題謎底】：{secret_bird}（{month}月出現頻率：{secret_freq}）
 
         請嚴格遵守以下規則生成猜謎關卡：
-        1. **題目與線索中絕對不可以出現「{secret_bird}」或其別名**，只能用代稱（例如「我」或「這隻神祕小鳥」）。
-        2. 根據下方【謎底詳細資料】，寫出三道由淺入深的線索提示：
-           - **線索一（校園出沒熱點與頻率）**：結合 {month} 月的出現頻率（{secret_freq}）與政大校園觀察地點。
-           - **線索二（外觀特徵）**：描述牠的羽色、體型或辨識重點。
-           - **線索三（聲音或特殊習性）**：描述牠的叫聲或有趣行為。
-        3. **不要在這裡揭曉答案**！最後請用親切語氣詢問挑戰者：「猜猜我是誰？請在下方互動答題區輸入你的答案，或點選『給我更多提示』／『直接揭曉答案』！」
-        4. 所有頻率與地點只能依據提供資料，絕不編造。
+1. **題目與線索中絕對不可以出現「{secret_bird}」或其別名**，只能用代稱（例如「我」或「這隻神祕小鳥」）。
+2. 根據下方【謎底詳細資料】，寫出三道由淺入深的線索提示：
+  - **線索一（校園出沒熱點與頻率）**：結合 {month} 月的出現頻率（{secret_freq}）與政大校園觀察地點。
+  - **線索二（外觀特徵）**：描述牠的羽色、體型或辨識重點。
+  - **線索三（聲音或特殊習性）**：描述牠的叫聲或有趣行為。
+3. **不要在這裡揭曉答案**！最後請用親切語氣詢問挑戰者：「猜猜我是誰？請在下方互動答題區輸入你的答案，或點選『給我更多提示』／『直接揭曉答案』！」
+4. 所有頻率與地點只能依據提供資料，絕不編造。
         """
         res = active_client.chat.completions.create(
             model=chat_model,
@@ -790,14 +797,14 @@ def stage2_generate_with_details(
     )
 
     sys_prompt = f"""
-    你是「歡迎來到政大鳥世界」的賞鳥 AI Agent，也是從政大畢業的賞鳥學長。
+    你是「歡迎來到政大鳥世界」的賞鳥 AI Agent，也是從政大畢業的賞鳥學長。請全程使用繁體中文。
     請依據【JSON 計畫】與【檢索資料】生成回覆：
-    1. 嚴格遵守資料真實性：**只能使用檢索資料中的鳥種、出現頻率與政大地點，絕對不可憑空編造**。
-    2. 依序介紹計畫指定的 **前 {top_n} 名**常見鳥種，每種鳥都要清楚列出：
-       - **鳥種名稱**與**出現頻率（%）**
-       - **政大最佳觀察地點**
-       - **特色與觀察小撇步**（結合外觀特徵與生態小知識）
-    3. 語氣親切、熱情，適合推薦給政大學弟妹與來訪民眾。
+1. 嚴格遵守資料真實性：**只能使用檢索資料中的鳥種、出現頻率與政大地點，絕對不可憑空編造**。
+2. 依序介紹計畫指定的 **前 {top_n} 名**常見鳥種，每種鳥都要清楚列出：
+  - **鳥種名稱**與**出現頻率（%）**
+  - **政大最佳觀察地點**
+  - **特色與觀察小撇步**（結合外觀特徵與生態小知識）
+3. 語氣親切、熱情，適合推薦給政大學弟妹與來訪民眾。
     {song_instruction}
     """
 
@@ -866,7 +873,6 @@ def _is_guess_correct(
     if norm_guess in norm_candidates:
         return True
 
-    # 使用者輸入完整句子時（例如「我猜是灰鶺鴒！」）
     return any(len(c) >= 2 and c in norm_guess for c in norm_candidates)
 
 
@@ -893,7 +899,7 @@ def evaluate_quiz_turn(
     secret_bird = quiz_state["secret_bird"]
     secret_freq = quiz_state["secret_freq"]
     month = quiz_state["month"]
-    info = rag_kb.extra_data["species_info"].get(secret_bird, {})
+    info = rag_kb.extra_data.get("species_info", {}).get(secret_bird, {})
     aliases = rag_kb.extra_data.get("aliases", {})
 
     def build_victory_block(prefix: str) -> str:
@@ -902,90 +908,76 @@ def evaluate_quiz_turn(
         features = info.get("features", "")
         song_block = ""
         if quiz_state.get("recommend_song", True):
-            song_block = (
-                f"\n\n🎵 **通關專屬正能量 K-pop 獎勵**：**{info.get('song', 'SEVENTEEN - God of Music')}**\n"
-                f"> 🎧 {info.get('song_reason', '帶著好心情繼續探索政大的鳥類世界吧！')}"
-            )
+            song = info.get("song", "SEVENTEEN - God of Music")
+            reason = info.get("song_reason", "適合在政大校園散步賞鳥時聆聽的正能量歌曲！")
+            song_block = f"\n\n🎵 **通關專屬正能量 K-pop 獎勵**：**{song}**\n> {reason}"
+
         return (
             f"{prefix}\n\n"
-            f"### 🐦 本題謎底：**{secret_bird}**（{month}月出現頻率：**{secret_freq}**）\n"
-            f"- **📍 政大最佳觀察地點**：{locations}\n"
-            f"- **👀 外觀與辨識重點**：{features}\n"
-            f"- **💡 生態小知識**：{fun_fact}"
+            f"### 🐦 謎底揭曉：**{secret_bird}**（{month}月出現頻率：{secret_freq}）\n"
+            f"- **政大最佳觀察地點**：{locations}\n"
+            f"- **辨識特徵**：{features}\n"
+            f"- **生態小知識**：{fun_fact}"
             f"{song_block}"
         )
 
     if action == "reveal":
-        revealed = collect_bird_photos(
-            [(secret_bird, f"{secret_bird}（{month}月 {secret_freq}）")],
-            aliases=aliases,
-        )
-        updated = {**quiz_state, "solved": True, "revealed_photos": revealed}
-        return build_victory_block("🎉 **揭曉答案時間！** 一起來認識這隻政大校園夥伴吧："), updated
+        updated_state = {**quiz_state, "solved": True, "active": False}
+        return build_victory_block("🎉 **揭曉答案時間！**"), updated_state
 
     if action == "hint":
         try:
             active_client = client or get_client(api_key)
-            _, _, _, chat_model = _resolve_api_config(
-                api_key=api_key, client=active_client
-            )
-            sys_prompt = f"""
-            你是「政大賞鳥猜謎挑戰」的貼心關主，挑戰者希望再獲得一個加碼提示。
-            謎底：{secret_bird}（絕對不可以在回覆中寫出鳥名或別名！）
-            請根據下方鳥種資訊，給一個有趣且更具體的追加提示（例如：名字有幾個字、常出現在哪個地標、或一個動作線索），語氣活潑鼓勵。
-            """
+            _, _, _, chat_model = _resolve_api_config(api_key=api_key, client=active_client)
             res = active_client.chat.completions.create(
                 model=chat_model,
                 messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(info, ensure_ascii=False)},
+                    {
+                        "role": "system",
+                        "content": (
+                            f"你是政大賞鳥猜謎關主，請用繁體中文為「{secret_bird}」提供一條更明顯的加碼線索"
+                            f"（可提示字數、首字偏旁或更具體的政大出沒細節），但絕對不可直接說出「{secret_bird}」的名字！"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"鳥種資料：{json.dumps(info, ensure_ascii=False)}",
+                    },
                 ],
-                temperature=0.5,
+                temperature=0.4,
             )
-            hint_msg = _scrub_bird_name(res.choices[0].message.content, secret_bird, aliases)
+            extra_hint = _scrub_bird_name(
+                res.choices[0].message.content, secret_bird, aliases
+            )
+            return f"💡 **加碼提示**：{extra_hint}", quiz_state
         except Exception:
-            clean_name = re.sub(r"\(.*?\)", "", secret_bird).strip()
-            loc_first = info.get("locations", ["政大校園"])[0]
-            hint_msg = (
-                f"💡 **加碼小提示**：這隻鳥的中文名稱共有 **{len(clean_name)} 個字**，"
-                f"下次經過 **{loc_first}** 時記得抬頭找找牠喔！"
+            first_char = secret_bird[0] if secret_bird else "？"
+            return (
+                f"💡 **加碼提示**：這隻鳥的名字一共有 **{len(re.sub(r'\\(.*?\\)', '', secret_bird))} 個字**，第一個字是「**{first_char}**」喔！",
+                quiz_state,
             )
-        return f"💡 **關主加碼提示**：\n\n{hint_msg}", quiz_state
 
     # action == "guess"
-    guess_clean = (user_guess or "").strip()
-    if not guess_clean:
-        return "✍️ 請先在輸入框寫下你猜的鳥種名稱（例如：`灰鶺鴒` 或 `白頭翁`），再送出猜測喔！", quiz_state
+    if not (user_guess or "").strip():
+        return "✍️ 請先在輸入框填入你猜的鳥種名稱再送出喔！", quiz_state
 
-    # 若使用者在猜測框輸入「提示」或「不知道」
-    if any(kw in guess_clean for kw in ("不知道", "放棄", "公佈", "公布", "看答案")):
-        revealed = collect_bird_photos(
-            [(secret_bird, f"{secret_bird}（{month}月 {secret_freq}）")],
-            aliases=aliases,
-        )
-        updated = {**quiz_state, "solved": True, "revealed_photos": revealed}
-        return build_victory_block("沒關係，賞鳥就是從一次次認識開始！我們來揭曉答案吧："), updated
-
-    attempts = quiz_state.get("attempts", 0) + 1
-    updated = {**quiz_state, "attempts": attempts}
-
-    if _is_guess_correct(guess_clean, secret_bird, aliases):
-        updated["solved"] = True
-        updated["revealed_photos"] = collect_bird_photos(
-            [(secret_bird, f"{secret_bird}（{month}月 {secret_freq}）")],
-            aliases=aliases,
-        )
+    attempts = int(quiz_state.get("attempts", 0)) + 1
+    if _is_guess_correct(user_guess, secret_bird, aliases):
+        updated_state = {
+            **quiz_state,
+            "attempts": attempts,
+            "solved": True,
+            "active": False,
+        }
         return (
-            build_victory_block(
-                f"🎊 **恭喜答對！（共猜了 {attempts} 次）** 你果然是政大賞鳥達人！"
-            ),
-            updated,
+            build_victory_block(f"🎊 **太強了！你在第 {attempts} 次就猜對了！**"),
+            updated_state,
         )
 
-    clean_name = re.sub(r"\(.*?\)", "", secret_bird).strip()
-    loc_first = info.get("locations", ["政大校園"])[0]
-    feedback = (
-        f"🤔 還差一點點喔！你猜的「**{guess_clean}**」不是這回合的謎底（目前已猜 {attempts} 次）。\n\n"
-        f"💡 **小提示**：這隻鳥的名稱一共有 **{len(clean_name)} 個字**，很常在 **{loc_first}** 出現！再猜猜看，或點擊「揭曉答案與 K-pop 獎勵」直接看正解！"
+    updated_state = {**quiz_state, "attempts": attempts}
+    first_char = secret_bird[0] if secret_bird else "？"
+    return (
+        f"🤔 還差一點點喔！（你猜的是「**{user_guess.strip()}**」，目前已嘗試 {attempts} 次）\n\n"
+        f"💡 再給你一個小線索：牠的標準名稱第一個字是「**{first_char}**」，常出沒在 **{'、'.join(info.get('locations', ['政大校園']))}** 一帶，再猜猜看吧！",
+        updated_state,
     )
-    return feedback, updated
