@@ -48,27 +48,36 @@ def _pick_available_groq_model(api_key: str) -> str:
         m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)
     ]
 
-    excluded_keywords = ("whisper", "guard", "embed", "tts", "safeguard", "vision")
+    # 排除非對話模型（語音、安全審查、向量、視覺），優先避開 OTPM 額度極低的推理型模型
+    strict_excluded = ("whisper", "guard", "embed", "tts", "safeguard", "vision", "r1")
     chat_candidates = [
         mid
         for mid in available_ids
-        if not any(kw in mid.lower() for kw in excluded_keywords)
+        if not any(kw in mid.lower() for kw in strict_excluded)
     ]
+
+    if not chat_candidates:
+        basic_excluded = ("whisper", "guard", "embed", "tts", "safeguard", "vision")
+        chat_candidates = [
+            mid
+            for mid in available_ids
+            if not any(kw in mid.lower() for kw in basic_excluded)
+        ]
 
     if not chat_candidates:
         raise RuntimeError(
             f"此 Groq 金鑰目前沒有可用的對話模型，帳號回傳清單：{available_ids}"
         )
 
+    # 優先挑選免費額度較寬鬆的通用模型，最後才選 qwen
     preferred_patterns = (
-        "70b",
-        "32b",
-        "17b",
-        "8b",
-        "llama",
-        "qwen",
-        "gemma",
+        "llama-3.3",
+        "llama-3.1",
+        "llama-4",
         "gpt-oss",
+        "llama",
+        "gemma",
+        "qwen",
     )
     chosen = chat_candidates[0]
     for pattern in preferred_patterns:
@@ -534,21 +543,18 @@ def stage1_planning(
     active_client = client or get_client(api_key)
     _, _, _, chat_model = _resolve_api_config(api_key=api_key, client=active_client)
     system_prompt = """
-    你是「歡迎來到政大鳥世界」的 Planning 規劃模組。請分析使用者輸入與介面模式，輸出嚴格的 JSON 格式（不要有 JSON 以外的文字）。
+    你是「歡迎來到政大鳥世界」的 Planning 規劃模組。請分析使用者輸入與介面模式，輸出精簡的 JSON 格式（不要有多餘文字）。
     JSON 欄位規範：
 - "intent":
   - 若介面模式為「政大賞鳥猜謎挑戰」，固定填 "quiz"
-  - 若使用者詢問特定鳥種幾月看得到、在哪裡看或相關特性（例如「五色鳥幾月最多？」、「請問在政大幾月最容易看到臺灣藍鵲？」），填 "species_query"
+  - 若使用者詢問特定鳥種幾月看得到、在哪裡看或相關特性，填 "species_query"
   - 其他查詢月份常見鳥類或未明講內容，填 "month_recommend"
-- "month": 整數 1~12。若使用者未提及月份或輸入無效（如「13月」、「0月」、「隨便」），填 null
-- "target_species": 若 intent 為 "species_query"，填入鳥種名稱（如 "五色鳥"、"臺灣藍鵲"），否則填 null
-- "top_n": 推薦鳥種數量，預設 5（請嚴格控制在 4~6 之間）
-- "recommend_song": 布林值，預設 true；若使用者明確要求不要推歌、不用配樂，則填 false
-- "need_clarify": 布林值。
-  - 若 intent 為 "species_query" 且 target_species 為 null，填 true
-  - 若 intent 為 "month_recommend" 或 "quiz" 且 month 為 null，填 true
-  - 其餘情況填 false
-- "quiz_bird_rank": 整數 0~7，僅在 intent 為 "quiz" 時填入，其餘可填 null
+- "month": 整數 1~12。若未提及月份或輸入無效，填 null
+- "target_species": 若 intent 為 "species_query"，填入鳥種名稱，否則填 null
+- "top_n": 推薦鳥種數量，預設 5（4~6 之間）
+- "recommend_song": 布林值，預設 true；若明確要求不要推歌則填 false
+- "need_clarify": 布林值（species_query 且缺鳥名，或 month_recommend/quiz 且缺月份時填 true，其餘 false）
+- "quiz_bird_rank": 整數 0~7（僅 quiz 模式填入，其餘 null）
     """
     res = active_client.chat.completions.create(
         model=chat_model,
@@ -561,6 +567,7 @@ def stage1_planning(
             },
         ],
         temperature=0.1,
+        max_tokens=200,
     )
     plan = json.loads(res.choices[0].message.content)
 
@@ -707,14 +714,14 @@ def stage2_generate_with_details(
             [sp_chunk["key"]], "1", api_key=api_key
         )
         song_rule = (
-            "最後請依據資料中的「專屬配對 K-pop」推薦一首正能量 K-pop 歌曲與理由。"
+            "最後請依據資料中的「專屬配對 K-pop」推薦一首正能量 K-pop 歌曲與簡短理由。"
             if plan.get("recommend_song", True)
             else "本次計畫設定 `recommend_song` 為 false，請勿推薦任何歌曲。"
         )
         sys_prompt = f"""
-        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請全程使用繁體中文，根據檢索到的【鳥種月份資料】與【地點與歌曲補充】，
-        告訴使用者這隻鳥在政大幾月最容易看到、各月頻率變化（可特別提醒 7 月因清單僅 3 份樣本極少僅供參考），
-        以及要去政大哪裡找牠與觀察小撇步。{song_rule}
+        你是「歡迎來到政大鳥世界」的賞鳥嚮導。請用繁體中文**簡潔扼要**回覆（總字數控制在 350 字以內），
+        根據檢索資料說明這隻鳥在政大幾月最容易看到、各月頻率變化（可簡短提醒 7 月樣本僅 3 份），
+        以及政大觀察地點與小撇步。{song_rule}
         嚴禁編造檢索資料以外的數據、百分比或校園地點。
         """
         res = active_client.chat.completions.create(
@@ -727,6 +734,7 @@ def stage2_generate_with_details(
                 },
             ],
             temperature=0.3,
+            max_tokens=650,
         )
         debug_chunks = [sp_chunk["text"]] + [c["text"] for c in loc_chunks]
         bird_photos = collect_bird_photos(
@@ -781,17 +789,16 @@ def stage2_generate_with_details(
         )
 
         sys_prompt = f"""
-        你是「政大賞鳥猜謎挑戰」的關主！請全程使用繁體中文。
+        你是「政大賞鳥猜謎挑戰」的關主！請用繁體中文**簡潔**出題（總字數控制在 300 字以內）。
         【本題謎底】：{secret_bird}（{month}月出現頻率：{secret_freq}）
 
-        請嚴格遵守以下規則生成猜謎關卡：
-1. **題目與線索中絕對不可以出現「{secret_bird}」或其別名**，只能用代稱（例如「我」或「這隻神祕小鳥」）。
-2. 根據下方【謎底詳細資料】，寫出三道由淺入深的線索提示：
-  - **線索一（校園出沒熱點與頻率）**：結合 {month} 月的出現頻率（{secret_freq}）與政大校園觀察地點。
-  - **線索二（外觀特徵）**：描述牠的羽色、體型或辨識重點。
-  - **線索三（聲音或特殊習性）**：描述牠的叫聲或有趣行為。
-3. **不要在這裡揭曉答案**！最後請用親切語氣詢問挑戰者：「猜猜我是誰？請在下方互動答題區輸入你的答案，或點選『給我更多提示』／『直接揭曉答案』！」
-4. 所有頻率與地點只能依據提供資料，絕不編造。
+        規則：
+1. **題目與線索中絕對不可出現「{secret_bird}」或其別名**，只能用「我」或「這隻神祕小鳥」。
+2. 寫出三道精簡線索：
+  - **線索一（出沒熱點與頻率）**：結合 {month} 月頻率（{secret_freq}）與政大觀察地點。
+  - **線索二（外觀特徵）**：簡述羽色、體型或辨識重點。
+  - **線索三（聲音或習性）**：簡述叫聲或行為。
+3. **不要揭曉答案**，最後邀請挑戰者在下方答題區作答！
         """
         res = active_client.chat.completions.create(
             model=chat_model,
@@ -800,6 +807,7 @@ def stage2_generate_with_details(
                 {"role": "user", "content": f"【謎底詳細資料】\n{secret_enrich}"},
             ],
             temperature=0.4,
+            max_tokens=550,
         )
         clues_text = _scrub_bird_name(
             res.choices[0].message.content,
@@ -837,20 +845,18 @@ def stage2_generate_with_details(
     )
 
     song_instruction = (
-        f"4. 最後請附上「🎵 {month}月政大賞鳥推薦曲」：**{month_song['song']}**，並結合推薦理由：{month_song['reason']}"
+        f"4. 最後用 2 句話附上「🎵 {month}月政大賞鳥推薦曲」：**{month_song['song']}**（理由：{month_song['reason']}）"
         if plan.get("recommend_song", True)
         else "4. 本次計畫設定 `recommend_song` 為 false，**請不要推薦任何歌曲**。"
     )
 
     sys_prompt = f"""
-    你是「歡迎來到政大鳥世界」的賞鳥 AI Agent，也是從政大畢業的賞鳥學長。請全程使用繁體中文。
-    請依據【JSON 計畫】與【檢索資料】生成回覆：
-1. 嚴格遵守資料真實性：**只能使用檢索資料中的鳥種、出現頻率與政大地點，絕對不可憑空編造**。
-2. 依序介紹計畫指定的 **前 {top_n} 名**常見鳥種，每種鳥都要清楚列出：
-  - **鳥種名稱**與**出現頻率（%）**
-  - **政大最佳觀察地點**
-  - **特色與觀察小撇步**（結合外觀特徵與生態小知識）
-3. 語氣親切、熱情，適合推薦給政大學弟妹與來訪民眾。
+    你是「歡迎來到政大鳥世界」的賞鳥學長。請用繁體中文**精簡扼要**回覆（總字數控制在 400 字以內）：
+1. **只能使用檢索資料中的鳥種、出現頻率與政大地點，絕對不可編造**。
+2. 依序條列介紹 **前 {top_n} 名**鳥種，每種鳥用 2 行精簡列出：
+  - **鳥種名稱（頻率%）**｜📍 觀察地點
+  - ✨ 特色與觀察撇步（1 句話重點）
+3. 語氣親切熱情，不寫冗長前言與結語。
     {song_instruction}
     """
 
@@ -868,6 +874,7 @@ def stage2_generate_with_details(
             },
         ],
         temperature=0.35,
+        max_tokens=650,
     )
     debug_chunks = (
         [month_chunk["text"]]
@@ -938,7 +945,7 @@ def evaluate_quiz_turn(
     """
     if not quiz_state or not quiz_state.get("active"):
         return (
-            "🧩 目前還沒有進行中的猜謎關卡喔！請先將模式切換為「政大賞鳥猜謎挑戰」，輸入月份（例如 `10月`）後點擊「🚀 執行 Agent」開始挑戰！",
+            "🧩 目前還沒有進行中的猜謎關卡喔！請先將模式切換為「政大賞鳥猜謎挑戰」，輸入月份（例如 `10月`）後點擊「🔍 開始探索」開始挑戰！",
             quiz_state,
         )
 
@@ -981,8 +988,8 @@ def evaluate_quiz_turn(
                     {
                         "role": "system",
                         "content": (
-                            f"你是政大賞鳥猜謎關主，請用繁體中文為「{secret_bird}」提供一條更明顯的加碼線索"
-                            f"（可提示字數、首字偏旁或更具體的政大出沒細節），但絕對不可直接說出「{secret_bird}」的名字！"
+                            f"你是政大賞鳥猜謎關主，請用繁體中文（50字以內）為「{secret_bird}」提供一條更明顯的加碼線索"
+                            f"（可提示字數或政大出沒細節），但絕對不可直接說出「{secret_bird}」的名字！"
                         ),
                     },
                     {
@@ -991,6 +998,7 @@ def evaluate_quiz_turn(
                     },
                 ],
                 temperature=0.4,
+                max_tokens=150,
             )
             extra_hint = _scrub_bird_name(
                 res.choices[0].message.content, secret_bird, aliases
